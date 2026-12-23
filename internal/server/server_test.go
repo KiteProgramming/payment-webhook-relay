@@ -103,6 +103,46 @@ func TestFailedDeliveryCanBeRetried(t *testing.T) {
 	}
 }
 
+// blockingRelay holds a delivery open until the test decides how it ends.
+type blockingRelay struct {
+	started chan struct{}
+	result  chan error
+}
+
+func (b *blockingRelay) Deliver(context.Context, []byte, http.Header) (int, error) {
+	b.started <- struct{}{}
+	return 1, <-b.result
+}
+
+// A provider that gives up waiting sends the event again while the first delivery
+// is still running. If that delivery then fails, the event must not be lost.
+func TestRetryDuringFailingDeliveryIsNotAcknowledged(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	rl := &blockingRelay{started: make(chan struct{}, 1), result: make(chan error, 1)}
+	h := newServer(rl, now).Handler()
+	body := `{"id":"evt_slow"}`
+	send := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, signed(body, now))
+		return w
+	}
+
+	first := make(chan *httptest.ResponseRecorder)
+	go func() { first <- send() }()
+	<-rl.started
+	if w := send(); w.Code != http.StatusConflict {
+		t.Fatalf("retry during delivery: %d, a 2xx here would stop the provider's retries", w.Code)
+	}
+	rl.result <- fmt.Errorf("down")
+	if w := <-first; w.Code != http.StatusBadGateway {
+		t.Fatalf("failed delivery: %d", w.Code)
+	}
+	rl.result <- nil
+	if w := send(); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "relayed") {
+		t.Fatalf("next retry: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestPermanentDownstreamErrorIs422(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	h := newServer(&fakeRelay{err: relay.PermanentError{Status: 400}}, now).Handler()

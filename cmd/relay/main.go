@@ -1,10 +1,12 @@
 // Command relay receives payment-provider webhooks, verifies their signatures,
-// drops duplicates and forwards each event once to a downstream service.
+// drops events it has already delivered and forwards the rest to a downstream
+// service.
 package main
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -49,7 +51,11 @@ func run(log *slog.Logger) error {
 		return errors.New("set STRIPE_WEBHOOK_SECRET and/or HMAC_WEBHOOK_SECRET")
 	}
 
-	store := idempotency.New(envDuration("DEDUP_TTL", 72*time.Hour))
+	store, err := openStore(log)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
 	srv := &server.Server{
 		Providers: providers,
 		Store:     store,
@@ -80,22 +86,50 @@ func run(log *slog.Logger) error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				store.Sweep()
+				if _, err := store.Sweep(); err != nil {
+					log.Error("journal cleanup failed", "err", err)
+				}
 			}
 		}
 	}()
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		_ = hs.Shutdown(sctx)
+		if err := hs.Shutdown(sctx); err != nil {
+			log.Warn("stopped before every delivery finished", "err", err)
+		}
 	}()
 
 	log.Info("listening", "addr", addr, "providers", len(providers))
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	// ListenAndServe returns as soon as Shutdown starts. Wait for the deliveries
+	// still in progress, so that their outcome is recorded.
+	<-drained
 	return nil
+}
+
+// openStore keeps delivered event IDs in DEDUP_FILE, or in memory without it.
+func openStore(log *slog.Logger) (*idempotency.Store, error) {
+	ttl := envDuration("DEDUP_TTL", 72*time.Hour)
+	path := os.Getenv("DEDUP_FILE")
+	if path == "" {
+		log.Warn("DEDUP_FILE is not set, so a restart forgets which events were delivered")
+		return idempotency.New(ttl), nil
+	}
+	store, skipped, err := idempotency.Open(path, ttl)
+	if err != nil {
+		return nil, fmt.Errorf("open DEDUP_FILE: %w", err)
+	}
+	if skipped > 0 {
+		log.Warn("skipped unreadable journal lines", "lines", skipped)
+	}
+	log.Info("journal loaded", "path", path, "events", store.Len())
+	return store, nil
 }
 
 func envInt(k string, def int) int {

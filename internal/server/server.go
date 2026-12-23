@@ -88,9 +88,16 @@ func (s *Server) webhook(p Provider) http.Handler {
 		key := p.Name + ":" + id
 		log = log.With("event_id", id)
 
-		if !s.Store.Begin(key) {
+		switch s.Store.Begin(key) {
+		case idempotency.Delivered:
 			log.Info("duplicate ignored")
 			writeJSON(w, http.StatusOK, map[string]string{"status": "duplicate"})
+			return
+		case idempotency.InFlight:
+			// The first delivery may still fail. A 200 here would end the
+			// provider's retries and the event could be lost, so ask it to retry.
+			log.Info("delivery already in progress")
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "delivery in progress"})
 			return
 		}
 		hdr := http.Header{}
@@ -99,7 +106,9 @@ func (s *Server) webhook(p Provider) http.Handler {
 		hdr.Set("X-Webhook-Event-Id", id)
 
 		attempts, err := s.Relay.Deliver(r.Context(), body, hdr)
-		s.Store.Done(key, err == nil)
+		if jerr := s.Store.Done(key, err == nil); jerr != nil {
+			log.Error("delivered, but not saved to the journal; a restart would forget it", "err", jerr)
+		}
 		if err != nil {
 			status := http.StatusBadGateway
 			var perm relay.PermanentError
